@@ -264,6 +264,7 @@ jobs:
       # IDs are optional (API-key-only setups leave them out) but all-or-none:
       # a partial set would silently apply WIF as "off".
       - name: Check required secrets
+        working-directory: . # runs before checkout: terraform/ doesn't exist yet
         env:
           AWS_APPLY_ROLE_ARN: ${{ secrets.AWS_APPLY_ROLE_ARN }}
         run: |
