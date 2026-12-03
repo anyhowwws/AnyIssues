@@ -1,0 +1,183 @@
+# FIXED FILE: copied byte-for-byte from AnyPlatform/workflows. Do not edit in an
+# app repo; change it in AnyPlatform and let /sync-repos roll it out.
+# Spec: AnyPlatform standards/security-checks.md.
+#
+# Tools are pinned release binaries checked against the SHA-256 below, cached
+# by that hash. Bump a version and its hash together, in AnyPlatform only.
+
+name: security
+
+on:
+  workflow_call:
+    inputs:
+      code:
+        type: string
+        default: "true"
+      deps:
+        type: string
+        default: "true"
+      workflows:
+        type: string
+        default: "true"
+      base:
+        description: commit to diff against; empty scans everything
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+  OSV_VERSION: "2.7.1"
+  OSV_SHA256: "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8"
+  ACTIONLINT_VERSION: "1.7.12"
+  ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+  SEMGREP_VERSION: "1.186.0"
+  ZIZMOR_VERSION: "1.32.0"
+
+jobs:
+  gitleaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/anyplatform-tools/gitleaks
+          key: gitleaks-${{ env.GITLEAKS_SHA256 }}
+      - name: Install gitleaks
+        run: |
+          set -euo pipefail
+          d=~/.cache/anyplatform-tools/gitleaks; mkdir -p "$d"
+          if [ ! -x "$d/gitleaks" ]; then
+            f="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+            curl -fsSL -o "$d/$f" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$f"
+            echo "${GITLEAKS_SHA256}  $d/$f" | sha256sum -c -
+            tar -xzf "$d/$f" -C "$d" gitleaks && rm "$d/$f"
+          fi
+          echo "$d" >> "$GITHUB_PATH"
+      - name: Scan the new commits
+        env:
+          BASE: ${{ inputs.base }}
+        run: |
+          set -euo pipefail
+          if [ -n "$BASE" ]; then range="$BASE..HEAD"; else range="HEAD"; fi
+          gitleaks git --no-banner --redact --exit-code 1 --log-opts="$range" .
+
+  semgrep:
+    if: inputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pip
+          key: semgrep-${{ env.SEMGREP_VERSION }}
+      - run: pipx install "semgrep==${SEMGREP_VERSION}"
+      - name: semgrep (findings introduced by this change)
+        env:
+          BASE: ${{ inputs.base }}
+          SEMGREP_SEND_METRICS: "off"
+        run: |
+          set -euo pipefail
+          args=(scan --config p/default --severity ERROR --error --metrics off --disable-version-check --quiet)
+          if [ -n "$BASE" ]; then args+=(--baseline-commit "$BASE"); fi
+          semgrep "${args[@]}"
+
+  osv-scanner:
+    if: inputs.deps == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/anyplatform-tools/osv
+          key: osv-${{ env.OSV_SHA256 }}
+      - name: Install osv-scanner
+        run: |
+          set -euo pipefail
+          d=~/.cache/anyplatform-tools/osv; mkdir -p "$d"
+          if [ ! -x "$d/osv-scanner" ]; then
+            curl -fsSL -o "$d/osv-scanner" "https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}/osv-scanner_linux_amd64"
+            echo "${OSV_SHA256}  $d/osv-scanner" | sha256sum -c -
+            chmod +x "$d/osv-scanner"
+          fi
+          echo "$d" >> "$GITHUB_PATH"
+      - name: Scan lockfiles
+        run: |
+          set -euo pipefail
+          if ! find . -path ./node_modules -prune -o \( -name package-lock.json -o -name pnpm-lock.yaml -o -name yarn.lock -o -name uv.lock -o -name poetry.lock -o -name 'requirements*.txt' -o -name go.sum -o -name Cargo.lock \) -print | grep -q .; then
+            echo "No lockfiles."; exit 0
+          fi
+          cfg=(); [ -f osv-scanner.toml ] && cfg=(--config osv-scanner.toml)
+          osv-scanner scan source "${cfg[@]}" --recursive .
+
+  workflows:
+    if: inputs.workflows == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/anyplatform-tools/actionlint
+            ~/.cache/pip
+          key: wf-${{ env.ACTIONLINT_SHA256 }}-${{ env.ZIZMOR_VERSION }}
+      - name: Install actionlint and zizmor
+        run: |
+          set -euo pipefail
+          d=~/.cache/anyplatform-tools/actionlint; mkdir -p "$d"
+          if [ ! -x "$d/actionlint" ]; then
+            f="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+            curl -fsSL -o "$d/$f" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$f"
+            echo "${ACTIONLINT_SHA256}  $d/$f" | sha256sum -c -
+            tar -xzf "$d/$f" -C "$d" actionlint && rm "$d/$f"
+          fi
+          echo "$d" >> "$GITHUB_PATH"
+          pipx install "zizmor==${ZIZMOR_VERSION}"
+      - name: actionlint
+        run: actionlint -color
+      - name: zizmor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: zizmor --min-severity medium --format plain .github/workflows
+      - name: Every action pinned to a commit SHA
+        run: |
+          set -euo pipefail
+          bad=$(grep -RhnE '^\s*-?\s*uses:\s*[^.][^@]*@' .github/workflows | grep -vE '@[0-9a-f]{40}(\s|$)' || true)
+          if [ -n "$bad" ]; then echo "::error::Unpinned actions (pin to a 40-char SHA with a # vX.Y.Z comment):"; echo "$bad"; exit 1; fi
+      - name: Read-only default token permissions
+        run: |
+          set -euo pipefail
+          rc=0
+          for f in .github/workflows/*.yml .github/workflows/*.yaml; do
+            [ -f "$f" ] || continue
+            if ! awk '/^permissions:/{p=1; next} p && /^[^ ]/{exit} p && /contents: *read/{ok=1} END{exit !ok}' "$f" \
+               && ! grep -qE '^permissions: *(read-all|\{\})' "$f"; then
+              echo "::error file=$f::top-level 'permissions: contents: read' is required"; rc=1
+            fi
+          done
+          exit $rc
+      - name: Fixed files match the manifest
+        run: |
+          set -euo pipefail
+          cd .github/workflows
+          if [ ! -f fixed.sha256 ]; then echo "::error::fixed.sha256 is missing; run /sync-repos"; exit 1; fi
+          sha256sum -c --quiet fixed.sha256 || { echo "::error::A fixed workflow differs from AnyPlatform. Do not edit it here; run /sync-repos."; exit 1; }
