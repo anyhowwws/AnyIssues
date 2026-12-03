@@ -133,6 +133,7 @@ jobs:
     steps:
       - id: role
         name: Plan role configured?
+        working-directory: . # runs before checkout: terraform/ doesn't exist yet
         env:
           ROLE: ${{ secrets.AWS_PLAN_ROLE_ARN }}
         run: |
