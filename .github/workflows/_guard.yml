@@ -1,0 +1,131 @@
+# FIXED FILE: copied byte-for-byte from AnyPlatform/workflows. Do not edit in an
+# app repo; change it in AnyPlatform and let /sync-repos roll it out.
+# Spec: AnyPlatform standards/cicd-standard.md §2, §6 and ADR 0001.
+#
+# changes:     which areas this PR (or main push) touched, so other jobs can
+#              skip in seconds instead of being filtered out of the trigger
+#              (a trigger filter would leave ci-ok unreported).
+# provenance:  on main, refuse any commit that is not the squash commit of a
+#              merged PR whose ci-ok passed. GitHub Free cannot block a direct
+#              push to a private repo's main; this makes such a push inert.
+
+name: guard
+
+on:
+  workflow_call:
+    inputs:
+      infra-paths:
+        description: space-separated path prefixes that count as infrastructure
+        type: string
+        default: "infra/"
+    outputs:
+      infra:
+        value: ${{ jobs.changes.outputs.infra }}
+      code:
+        value: ${{ jobs.changes.outputs.code }}
+      deps:
+        value: ${{ jobs.changes.outputs.deps }}
+      workflows:
+        value: ${{ jobs.changes.outputs.workflows }}
+      base:
+        description: commit to diff against (PR base, or the previous main commit)
+        value: ${{ jobs.changes.outputs.base }}
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      infra: ${{ steps.diff.outputs.infra }}
+      code: ${{ steps.diff.outputs.code }}
+      deps: ${{ steps.diff.outputs.deps }}
+      workflows: ${{ steps.diff.outputs.workflows }}
+      base: ${{ steps.diff.outputs.base }}
+    steps:
+      # The changed-file list comes from the API, not git: the checkout keeps no
+      # credentials, so fetching the base commit of a private repo would fail.
+      - id: diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+          INFRA_PATHS: ${{ inputs.infra-paths }}
+        run: |
+          set -euo pipefail
+          all() { for k in infra code deps workflows; do echo "$k=true" >> "$GITHUB_OUTPUT"; done; echo "base=${1:-}" >> "$GITHUB_OUTPUT"; }
+          case "$EVENT" in
+            pull_request)
+              base="$PR_BASE"
+              gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" --paginate --jq '.[].filename' > changed.txt || { all "$base"; exit 0; }
+              ;;
+            push)
+              base="$BEFORE"
+              if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then all ""; exit 0; fi
+              # compare lists at most 300 files; more than that, treat everything as changed.
+              n=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${base}...${SHA}" --jq '.files | length') || { all "$base"; exit 0; }
+              [ "$n" -lt 300 ] || { all "$base"; exit 0; }
+              gh api "repos/${GITHUB_REPOSITORY}/compare/${base}...${SHA}" --jq '.files[].filename' > changed.txt
+              ;;
+            *)
+              base=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}" --jq '.parents[0].sha // empty' || true)
+              all "$base"; exit 0
+              ;;
+          esac
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          has() { grep -Eq "$1" changed.txt && echo true || echo false; }
+          read -ra prefixes <<<"$INFRA_PATHS"
+          infra_re="^($(printf '%s\n' "${prefixes[@]}" | sed 's/[.]/[.]/g' | paste -sd'|' -))"
+          {
+            echo "infra=$(has "$infra_re")"
+            echo "workflows=$(has '^\.github/')"
+            echo "deps=$(has '(^|/)(package(-lock)?\.json|pnpm-lock\.yaml|yarn\.lock|uv\.lock|poetry\.lock|requirements[^/]*\.txt|pyproject\.toml|go\.(mod|sum)|Cargo\.(toml|lock)|Gemfile\.lock|\.terraform\.lock\.hcl|Dockerfile)$')"
+            echo "code=$(grep -Ev '(\.md$|^\.github/|^LICENSE)' changed.txt | grep -q . && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+          echo "### Changed areas" >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^(infra|code|deps|workflows)=' "$GITHUB_OUTPUT" >> "$GITHUB_STEP_SUMMARY"
+
+  provenance:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.sha }}
+    steps:
+      - name: Commit is the squash merge of a PR with a green ci-ok
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error::Provenance guard: $1 Nothing is applied or deployed. Revert or supersede this commit through a PR."
+            title="Provenance guard refused ${SHA::7} on main"
+            if ! gh issue list -R "$REPO" --state open --label needs-human --search "$title in:title" --json number --jq '.[0].number' | grep -q .; then
+              gh issue create -R "$REPO" --label needs-human --title "$title" \
+                --body "The main run ${GITHUB_SERVER_URL}/${REPO}/actions/runs/${GITHUB_RUN_ID} refused ${SHA}: $1" >/dev/null || true
+            fi
+            exit 1
+          }
+          parents=$(gh api "repos/$REPO/commits/$SHA" --jq '.parents | length')
+          [ "$parents" = "1" ] || fail "commit has $parents parents; only squash merges are allowed."
+          pr=$(gh api "repos/$REPO/commits/$SHA/pulls" \
+            --jq "[.[] | select(.merged_at != null and .base.ref == \"main\" and .merge_commit_sha == \"$SHA\")] | if length == 1 then .[0] else empty end")
+          [ -n "$pr" ] || fail "commit is not the merge commit of exactly one merged PR into main (direct push?)."
+          number=$(jq -r .number <<<"$pr"); head=$(jq -r .head.sha <<<"$pr")
+          conclusion=$(gh api "repos/$REPO/commits/$head/check-runs?check_name=ci-ok&filter=latest" \
+            --jq '[.check_runs[] | select(.app.slug == "github-actions")] | sort_by(.completed_at) | last | .conclusion // "missing"')
+          [ "$conclusion" = "success" ] || fail "PR #$number was merged while ci-ok on its head was '$conclusion'."
+          echo "PR #$number, head ${head::7}, ci-ok success: OK" | tee -a "$GITHUB_STEP_SUMMARY"

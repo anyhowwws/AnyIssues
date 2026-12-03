@@ -363,10 +363,25 @@ the Claude Console:
 
 ## Optional: continuous deployment
 
-`.github/workflows/deploy.yml` always runs the tests and `terraform validate`
-on pull requests and pushes. It can also deploy on every push to `main`, using
-a short-lived AWS role over OIDC, so no AWS keys are stored in GitHub. The role
-only trusts `main` of your repo, never pull requests. To turn it on:
+`.github/workflows/ci.yml` runs on every pull request and every push to `main`:
+
+| On | What runs |
+|---|---|
+| Pull request | Tests, `terraform validate`, security checks (secrets, code, workflows), and a **plan** of what the PR would change, posted as one PR comment (counts only). The plan uses a read-only AWS role that only pull requests can use. It can't read any secret value. |
+| Merge to `main` | A provenance check (the commit must be the squash merge of a PR whose `ci-ok` passed), then the tests again, then **deploy**: plan to a file, refuse if it deletes anything the PR wasn't labelled `allow-destroy` for, and apply exactly that plan. |
+
+`ci-ok` is the single check that sums up the rest. Make it required on `main`
+(a ruleset: squash merges only, `ci-ok` required) to get the full flow. AWS
+access is OIDC both ways, so no AWS keys are stored in GitHub. Fork PRs get
+the static checks only: GitHub gives them no OIDC token and no secrets.
+
+`_guard.yml` and `_security.yml` come unchanged from the author's CI/CD
+standard (their hashes are in `fixed.sha256`). In your fork they're yours to
+edit; delete `fixed.sha256` if you do. The provenance check expects changes to
+reach `main` through pull requests. If you'd rather push straight to `main`,
+remove the `provenance` job from `_guard.yml`.
+
+To turn deploys on:
 
 1. **Make sure the AWS account has a GitHub OIDC provider.** There's one per
    account; create it if `aws iam list-open-id-connect-providers` shows none:
@@ -375,7 +390,7 @@ only trusts `main` of your repo, never pull requests. To turn it on:
    aws iam create-open-id-connect-provider --url https://token.actions.githubusercontent.com --client-id-list sts.amazonaws.com
    ```
 
-2. **Create the deploy role and state bucket.** Set `enable_ci_deploy = true`
+2. **Create the CI roles and state bucket.** Set `enable_ci_deploy = true`
    in `terraform.tfvars` (and `ci_github_repo` if your repo isn't named
    `AnyIssues`), then run `terraform apply`.
 3. **Move Terraform state into S3:**
@@ -397,7 +412,8 @@ only trusts `main` of your repo, never pull requests. To turn it on:
 
    | Name | Kind | Value |
    |---|---|---|
-   | `AWS_GITHUB_ACTIONS_ROLE_ARN` | secret | `terraform output -raw github_actions_role_arn` |
+   | `AWS_APPLY_ROLE_ARN` | secret | `terraform output -raw github_actions_role_arn` |
+   | `AWS_PLAN_ROLE_ARN` | secret | `terraform output -raw github_actions_plan_role_arn` (optional: without it, PRs skip the plan) |
    | `TF_STATE_BUCKET` | secret | `terraform output -raw terraform_state_bucket` |
    | `TF_VAR_GITHUB_PAT` | secret | your GitHub token |
    | `TF_VAR_ALLOWED_TELEGRAM_USER_ID` | secret | your Telegram user ID |
@@ -411,9 +427,9 @@ only trusts `main` of your repo, never pull requests. To turn it on:
    Set all three keyless-auth IDs or none. The workflow stops on a partial set,
    which would otherwise switch keyless auth off without telling you.
 
-The deploy job prints only the `Plan:` and `Apply complete!` lines, because
-full Terraform output would list every repo you own, private ones included.
-Run `terraform plan` locally when you need the detail.
+Plan and apply print only their summary lines, and the PR comment shows only
+counts, because full Terraform output would list every repo you own, private
+ones included. Run `terraform plan` locally when you need the detail.
 
 ## Running the tests
 

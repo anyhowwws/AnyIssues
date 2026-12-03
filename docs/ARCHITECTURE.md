@@ -77,7 +77,8 @@ Telegram ──▶ API Gateway ──▶ webhook_handler ──▶ SQS ──▶
 | **DynamoDB Scan for the pending-edit lookup** | The table only holds one user's live drafts, because TTL evicts the rest. A GSI on `(chat_id, status)` would add write amplification and eventual-consistency edge cases for no gain. | Revisit if this ever becomes multi-user. |
 | **Secrets in SSM, never in Terraform state** | This replaced Secrets Manager, whose `secret_version` resource puts the plaintext credential in `terraform.tfstate`. SSM parameters are created out-of-band, and Terraform only interpolates their *paths*. Deliberately, there is no `data "aws_ssm_parameter"` either, because that also writes the decrypted value into state. | Terraform no longer checks that the parameters exist. Also removes Secrets Manager's per-secret monthly fee. |
 | **API key by default, Workload Identity Federation optional** | A new user gets running with one SSM-stored API key. WIF is an opt-in upgrade: each Lambda gets an AWS-signed JWT for its own IAM role from `sts:GetWebIdentityToken` and exchanges it for a short-lived Anthropic token. Terraform outputs the exact CEL match expression for the federation rule, so nobody hand-builds role ARNs. | WIF failures fall back to the key silently, so the README tells users to check the logs once. |
-| **GitHub Actions → AWS via OIDC** | No stored AWS keys. The deploy role trusts only `main` of this repo, never PRs from forks, and its policy is scoped to this project's resource-name prefixes rather than admin. | Opt-in (`enable_ci_deploy`), so forks can deploy from a laptop with no bootstrap. |
+| **GitHub Actions → AWS via OIDC, two roles** | No stored AWS keys. Pull requests plan with a read-only role that trusts only this repo's `pull_request` subject and is denied every secret read; only `main` can assume the deploy role, whose policy is scoped to this project's resource-name prefixes rather than admin. Fork PRs get no OIDC token. | Opt-in (`enable_ci_deploy`), so forks can deploy from a laptop with no bootstrap. |
+| **Self-contained, but on the author's CI/CD standard** | The author's private apps run through a central platform that owns their CI roles and state. This repo is meant to be forked, so it owns its own (the platform's "showcase" tier) and adopts the rest of the standard: one required `ci-ok` check, a PR plan, a provenance check before deploy, destroy guards, pinned actions and the shared security checks. | Its CI roles live in the stack they deploy, so a bad apply could lock CI out. Fine for one owner and one stack. |
 | **Weekday decided in the Lambda** | Scheduler passes `<aws.scheduler.scheduled-time>`, so one schedule and one `digest_schedule` cron stay as they were; a retry after midnight still counts as the intended day | Needs the runtime's tz database; an unknown zone falls back to UTC with a log line |
 | **`setMyCommands` from the webhook, once per container** | No manual curl step, menu can't drift from code | One extra Telegram call per cold start (after the reply, failures ignored) |
 
@@ -164,7 +165,7 @@ one draft; double Confirm produces one issue; Markdown-hostile LLM output
 renders; permanent versus transient LLM failures; WIF token exchange and
 fallback; digest ordering, linkifying and chunking; Monday/focus modes and
 empty-day skipping; chat commands and menu registration; reserved-word aliasing.
-CI runs the suite plus `terraform fmt`/`validate` on every PR.
+CI runs the suite, `terraform fmt`/`validate`, the security checks and a read-only plan on every PR.
 
 ## Roadmap
 

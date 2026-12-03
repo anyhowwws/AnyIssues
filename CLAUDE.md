@@ -17,7 +17,7 @@ opt-in to "every repo is a project", SSM, and WIF), the code and `docs/ARCHITECT
   must accept both Lambda roles: `terraform output anthropic_wif_cel_expression`. GitHub via fine-grained
   PAT. Secrets in SSM Parameter Store (SecureString, provisioned out-of-band -- see terraform/ssm.tf),
   never in terraform.tfstate.
-- Deploys: GitHub Actions on push to main, AWS via OIDC (terraform/cicd.tf), state in S3.
+- Deploys: `.github/workflows/ci.yml` -- PR plan (read-only role) and deploy on merge to main, AWS via OIDC (terraform/cicd.tf), state in S3.
 - State: one DynamoDB table `drafts` (hash key `draft_id`, TTL attr `ttl`).
 
 ## Layout
@@ -45,8 +45,8 @@ opt-in to "every repo is a project", SSM, and WIF), the code and `docs/ARCHITECT
 - **This repo is public, and so are its Actions logs.** Never commit (or print in CI) anything that
   identifies the deployment: AWS account ID, state bucket name, role ARNs, webhook URL, Anthropic
   org / service-account / federation-rule IDs, Telegram user ID, private repo names. These live in
-  `terraform.tfvars`, `-backend-config`, and Actions *secrets* (not variables). The deploy job prints only
-  plan/apply summary lines for this reason -- keep it that way.
+  `terraform.tfvars`, `-backend-config`, and Actions *secrets* (not variables). The deploy job and PR plan
+  comment print only summary lines for this reason -- keep it that way.
 - The repo is meant to be forked and self-hosted: keep anything owner-specific in variables, not
   hardcoded. CI/CD + remote state (`cicd.tf`) is opt-in via `enable_ci_deploy`; this deployment
   has it on (tfvars + workflow), and the state bucket has `prevent_destroy`.
@@ -65,3 +65,9 @@ opt-in to "every repo is a project", SSM, and WIF), the code and `docs/ARCHITECT
   because `terraform/scripts/build_lambda_zip.py` zips one directory per function.
 - Work only in `terraform/`, `lambdas/`, `.github/`, `README.md`, `docs/`. Report at the brief's numbered checkpoints,
   grounded in tool output; say explicitly what is untestable without live credentials.
+
+## Shipping
+
+- branch → commit → push → `gh pr create` → `gh pr checks --watch` → `gh pr merge --squash --delete-branch`, only when `ci-ok` passes. Never push to `main`; never `terraform apply` locally for changes that can ship by PR.
+- A ⛔ in the PR's plan comment (a delete or replace) means stop and ask the owner; never add the `allow-destroy` label.
+- Showcase tier of AnyPlatform (its ADR 0002): this repo owns its CI roles, state bucket and SSM secrets (`terraform/cicd.tf`, `ssm.tf`); AnyPlatform only manages repo settings. `_guard.yml`/`_security.yml` are fixed files (`fixed.sha256`) -- change them in AnyPlatform.

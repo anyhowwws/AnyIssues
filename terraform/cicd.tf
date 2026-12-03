@@ -1,12 +1,17 @@
 # OPTIONAL -- only created when var.enable_ci_deploy = true. Leave it off
 # for a plain `terraform apply` from your laptop with local state.
 #
-# When on: GitHub Actions deploys this project on every push to main (see
-# .github/workflows/deploy.yml). Auth is OIDC: GitHub mints a short-lived
-# token, exchanged here for temporary credentials scoped to exactly this
-# repo's main branch. No static AWS keys anywhere, same reasoning as the
-# Anthropic WIF setup in the Lambda handlers. Also creates the S3 bucket the
-# workflow keeps Terraform state in (see backend.tf.example).
+# When on: GitHub Actions plans every pull request and deploys every merge to
+# main (see .github/workflows/ci.yml). Auth is OIDC: GitHub mints a short-lived
+# token, exchanged here for temporary credentials. Two roles, never keys:
+#
+#   plan   -- pull requests of this repo only; read-only, and denied every
+#             secret read. Fork PRs get no OIDC token at all.
+#   deploy -- main only; scoped to this project's resource-name prefixes.
+#
+# Same reasoning as the Anthropic WIF setup in the Lambda handlers. Also
+# creates the S3 bucket the workflow keeps Terraform state in (see
+# backend.tf.example).
 
 # An IAM OIDC provider is one-per-URL-per-AWS-account -- this account
 # already has one for GitHub Actions (another project's Terraform manages
@@ -130,10 +135,11 @@ resource "aws_iam_role_policy" "github_actions_deploy" {
         }
       },
       {
-        Sid      = "ApiGatewayHttpApi"
-        Effect   = "Allow"
-        Action   = ["apigateway:*"]
-        Resource = ["arn:aws:apigateway:${var.aws_region}::/apis", "arn:aws:apigateway:${var.aws_region}::/apis/*"]
+        Sid    = "ApiGatewayHttpApi"
+        Effect = "Allow"
+        Action = ["apigateway:*"]
+        # /tags/* is where API Gateway tags live (TagResource/UntagResource).
+        Resource = ["arn:aws:apigateway:${var.aws_region}::/apis", "arn:aws:apigateway:${var.aws_region}::/apis/*", "arn:aws:apigateway:${var.aws_region}::/tags/*"]
       },
       {
         Sid      = "SqsQueues"
@@ -177,8 +183,83 @@ resource "aws_iam_role_policy" "github_actions_deploy" {
   })
 }
 
+# ---------------- PR plan role ----------------
+# Lets a pull request show what it would change before it merges. The trust
+# names the pull_request subject only: a branch push or main gets
+# "...:ref:refs/heads/<branch>", which never matches.
+
+data "aws_iam_policy_document" "github_actions_plan_assume" {
+  count = var.enable_ci_deploy ? 1 : 0
+  statement {
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+    principals {
+      type        = "Federated"
+      identifiers = [data.aws_iam_openid_connect_provider.github_actions[0].arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+    condition {
+      test     = "StringLike"
+      variable = "token.actions.githubusercontent.com:sub"
+      values   = ["repo:${var.github_owner}@*/${var.ci_github_repo}@*:pull_request"]
+    }
+  }
+}
+
+resource "aws_iam_role" "github_actions_plan" {
+  count                = var.enable_ci_deploy ? 1 : 0
+  name                 = "${var.project_name}-github-actions-plan"
+  description          = "GitHub Actions: terraform plan for pull requests. Read-only."
+  assume_role_policy   = data.aws_iam_policy_document.github_actions_plan_assume[0].json
+  max_session_duration = 3600
+}
+
+# terraform plan refreshes every resource type this config manages; listing
+# each read action by hand drifts as the config grows. ReadOnlyAccess covers
+# them, and the deny below takes back what a plan never needs.
+resource "aws_iam_role_policy_attachment" "github_actions_plan_readonly" {
+  count      = var.enable_ci_deploy ? 1 : 0
+  role       = aws_iam_role.github_actions_plan[0].name
+  policy_arn = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+}
+
+resource "aws_iam_role_policy" "github_actions_plan" {
+  count = var.enable_ci_deploy ? 1 : 0
+  name  = "${var.project_name}-github-actions-plan"
+  role  = aws_iam_role.github_actions_plan[0].id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        # The bot token, PAT and Claude key live in SSM. A plan only
+        # interpolates their paths, so no PR job ever reads a value.
+        Sid      = "NoSecretValues"
+        Effect   = "Deny"
+        Action   = ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath", "secretsmanager:GetSecretValue", "kms:Decrypt"]
+        Resource = "*"
+      },
+      {
+        # ReadOnlyAccess reads every object in the account; a plan needs
+        # only this project's state.
+        Sid         = "OnlyThisState"
+        Effect      = "Deny"
+        Action      = ["s3:GetObject", "s3:GetObjectVersion"]
+        NotResource = ["${aws_s3_bucket.terraform_state[0].arn}/*"]
+      },
+    ]
+  })
+}
+
+output "github_actions_plan_role_arn" {
+  description = "Set as AWS_PLAN_ROLE_ARN in the repo's Actions secrets"
+  value       = one(aws_iam_role.github_actions_plan[*].arn)
+}
+
 output "github_actions_role_arn" {
-  description = "Set as AWS_GITHUB_ACTIONS_ROLE_ARN in the repo's Actions secrets/vars"
+  description = "Set as AWS_APPLY_ROLE_ARN in the repo's Actions secrets"
   value       = one(aws_iam_role.github_actions_deploy[*].arn)
 }
 

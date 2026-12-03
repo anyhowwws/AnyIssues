@@ -1,0 +1,348 @@
+# AnyIssues pipeline.
+#
+# PR:   guard(changes) -> security + test + terraform(static) -> plan (PR role,
+#       summary comment, destroy guard) -> ci-ok
+# main: guard(changes + provenance) -> test + terraform(static) -> deploy
+#       (deploy role: plan to a file, destroy guard, apply only that plan,
+#       only when it changes something)
+#
+# _guard.yml and _security.yml are fixed files from the AnyPlatform standard
+# (checked against fixed.sha256); everything else is this repo's. ci-ok is the
+# one required check. README "Continuous deployment" covers a fork's setup.
+#
+# This repo is public, and so are its Actions logs. Anything that identifies
+# the deployment (role ARNs, state bucket, Anthropic federation IDs, Telegram
+# user ID, PAT) is an Actions *secret* -- masked in logs -- never a variable.
+# Plan/apply output stays on the runner: it lists a label resource for every
+# repo the owner has, private ones included, so only summary lines and
+# redacted error lines are printed or posted.
+
+name: ci
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+  schedule:
+    - cron: "17 3 * * 1" # weekly full security scan of main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # PRs: newest push wins. main: every run finishes, in order.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  guard:
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      issues: write
+    uses: ./.github/workflows/_guard.yml
+    with:
+      # Lambda source is zipped and shipped by Terraform, so it counts too.
+      infra-paths: "terraform/ lambdas/"
+
+  security:
+    needs: guard
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_security.yml
+    with:
+      code: ${{ needs.guard.outputs.code }}
+      deps: ${{ needs.guard.outputs.deps }}
+      workflows: ${{ needs.guard.outputs.workflows }}
+      base: ${{ needs.guard.outputs.base }}
+
+  test:
+    needs: guard
+    if: needs.guard.outputs.code == 'true' && github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install boto3
+      - run: python -m py_compile lambdas/*/handler.py
+      - run: python -m unittest discover -s lambdas/tests -v
+
+  # Backend-less: needs no credentials, so it also runs for fork PRs.
+  terraform:
+    needs: guard
+    if: needs.guard.outputs.infra == 'true' && github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.15.8"
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive -no-color
+      - run: terraform init -backend=false -input=false -no-color
+      - run: terraform validate -no-color
+
+  # Shows what a PR would change before it merges, as one PR comment (counts
+  # only), with the read-only plan role. Same-repo PRs only: fork PRs get no
+  # OIDC token and no secrets. Skipped until AWS_PLAN_ROLE_ARN is set.
+  plan:
+    needs: [guard, test, terraform]
+    if: >-
+      !cancelled() && !failure() &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      needs.guard.outputs.infra == 'true' &&
+      vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: tf-plan-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    defaults:
+      run:
+        working-directory: terraform
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      TF_VAR_github_pat: ${{ secrets.TF_VAR_GITHUB_PAT }}
+      TF_VAR_github_owner: ${{ vars.TF_VAR_GITHUB_OWNER }}
+      TF_VAR_allowed_telegram_user_id: ${{ secrets.TF_VAR_ALLOWED_TELEGRAM_USER_ID }}
+      TF_VAR_anthropic_federation_rule_id: ${{ secrets.TF_VAR_ANTHROPIC_FEDERATION_RULE_ID }}
+      TF_VAR_anthropic_organization_id: ${{ secrets.TF_VAR_ANTHROPIC_ORGANIZATION_ID }}
+      TF_VAR_anthropic_service_account_id: ${{ secrets.TF_VAR_ANTHROPIC_SERVICE_ACCOUNT_ID }}
+      TF_VAR_anthropic_workspace_id: ${{ secrets.TF_VAR_ANTHROPIC_WORKSPACE_ID }}
+      TF_VAR_enable_ci_deploy: "true"
+    steps:
+      - id: role
+        name: Plan role configured?
+        env:
+          ROLE: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+        run: |
+          if [ -n "$ROLE" ]; then echo "ok=true" >> "$GITHUB_OUTPUT"
+          else echo "::notice::AWS_PLAN_ROLE_ARN is not set; skipping the PR plan (README, \"Continuous deployment\")."; fi
+      - if: steps.role.outputs.ok == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: steps.role.outputs.ok == 'true'
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          role-session-name: plan-${{ github.run_id }}
+          aws-region: ap-southeast-1
+          mask-aws-account-id: true
+      - if: steps.role.outputs.ok == 'true'
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.15.8"
+          terraform_wrapper: false
+      - if: steps.role.outputs.ok == 'true'
+        name: terraform init
+        env:
+          BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+        run: |
+          cp backend.tf.example backend.tf
+          terraform init -no-color -backend-config="bucket=$BUCKET" > init.log 2>&1 || { grep -E 'Error' init.log | sed -E 's#"[^"]*"#"<redacted>"#g'; exit 1; }
+      # -lock=false: a plan writes nothing, and the plan role can't write state.
+      - id: plan
+        if: steps.role.outputs.ok == 'true'
+        name: terraform plan
+        run: |
+          set +e
+          terraform plan -lock=false -no-color -detailed-exitcode -out=tfplan > plan.log 2>&1
+          code=$?
+          set -e
+          echo "exit=$code" >> "$GITHUB_OUTPUT"
+          if [ "$code" -eq 1 ]; then
+            grep -E 'Error:' plan.log | sed -E 's#(github\.com/(repos/)?)[^/[:space:]]+/[^/[:space:]:"]+#\1<owner>/<repo>#g; s#"[^"]*"#"<redacted>"#g' > errors.txt || true
+            cat errors.txt
+            exit 0
+          fi
+          grep -E '^(Plan:|No changes\.|Changes to Outputs:)' plan.log | head -1 > summary.txt || true
+          destroys=$(terraform show -json tfplan | jq '[.resource_changes[]? | select(.change.actions | index("delete"))] | length')
+          echo "destroys=$destroys" >> "$GITHUB_OUTPUT"
+      - name: Comment the plan (counts only)
+        if: always() && steps.plan.outputs.exit != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXIT: ${{ steps.plan.outputs.exit }}
+          DESTROYS: ${{ steps.plan.outputs.destroys }}
+          ALLOW: ${{ contains(github.event.pull_request.labels.*.name, 'allow-destroy') }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          marker="<!-- terraform-plan:terraform -->"
+          {
+            echo "$marker"
+            echo "### Terraform plan · ${GITHUB_SHA::7}"
+            case "$EXIT" in
+              0) echo "No changes." ;;
+              2) echo "**Changes infrastructure.** $(cat summary.txt 2>/dev/null || true)" ;;
+              *) echo "**Plan failed.**"; echo; echo '```'; head -c 20000 errors.txt 2>/dev/null || true; echo '```' ;;
+            esac
+            if [ "${DESTROYS:-0}" -gt 0 ]; then
+              if [ "$ALLOW" = true ]; then echo "> ⚠️ ${DESTROYS} resource(s) deleted or replaced, allowed by \`allow-destroy\`."
+              else echo "> ⛔ ${DESTROYS} resource(s) deleted or replaced. The owner adds the \`allow-destroy\` label to let this merge."; fi
+            fi
+            echo
+            echo "<sub>Counts only: the full plan names private repos, so it stays on the runner.</sub>"
+          } > comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+          id=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" --paginate \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"${marker}\"))) | .id" | head -1)
+          if [ -n "$id" ]; then
+            jq -n --rawfile body comment.md '{body: $body}' | gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${id}" --input - >/dev/null
+          else
+            gh pr comment "$PR" --body-file comment.md
+          fi
+      - name: Plan failed
+        if: steps.plan.outputs.exit == '1'
+        run: exit 1
+      - name: Destroy guard
+        if: steps.plan.outputs.destroys != '' && steps.plan.outputs.destroys != '0' && !contains(github.event.pull_request.labels.*.name, 'allow-destroy')
+        env:
+          DESTROYS: ${{ steps.plan.outputs.destroys }}
+        run: |
+          echo "::error::Plan deletes or replaces ${DESTROYS} resource(s). The owner adds the allow-destroy label to proceed."
+          exit 1
+
+  # Opt-in per repo (DEPLOY_ENABLED = "true"), so a fork runs tests without a
+  # red deploy job. Runs only after the provenance guard passed.
+  deploy:
+    needs: [guard, test, terraform]
+    if: >-
+      !cancelled() && !failure() &&
+      vars.DEPLOY_ENABLED == 'true' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (needs.guard.outputs.infra == 'true' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: deploy-main
+      cancel-in-progress: false # never cancel a half-finished apply
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: read
+    defaults:
+      run:
+        working-directory: terraform
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      TF_VAR_github_pat: ${{ secrets.TF_VAR_GITHUB_PAT }}
+      TF_VAR_github_owner: ${{ vars.TF_VAR_GITHUB_OWNER }}
+      TF_VAR_allowed_telegram_user_id: ${{ secrets.TF_VAR_ALLOWED_TELEGRAM_USER_ID }}
+      TF_VAR_anthropic_federation_rule_id: ${{ secrets.TF_VAR_ANTHROPIC_FEDERATION_RULE_ID }}
+      TF_VAR_anthropic_organization_id: ${{ secrets.TF_VAR_ANTHROPIC_ORGANIZATION_ID }}
+      TF_VAR_anthropic_service_account_id: ${{ secrets.TF_VAR_ANTHROPIC_SERVICE_ACCOUNT_ID }}
+      TF_VAR_anthropic_workspace_id: ${{ secrets.TF_VAR_ANTHROPIC_WORKSPACE_ID }}
+      TF_VAR_enable_ci_deploy: "true" # keep the roles + state bucket this job relies on
+      TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+    steps:
+      # Fail before touching anything if a secret is missing. The three WIF
+      # IDs are optional (API-key-only setups leave them out) but all-or-none:
+      # a partial set would silently apply WIF as "off".
+      - name: Check required secrets
+        env:
+          AWS_APPLY_ROLE_ARN: ${{ secrets.AWS_APPLY_ROLE_ARN }}
+        run: |
+          missing=0
+          for v in AWS_APPLY_ROLE_ARN TF_VAR_github_pat TF_VAR_github_owner TF_VAR_allowed_telegram_user_id TF_STATE_BUCKET; do
+            if [ -z "${!v}" ]; then echo "::error::$v is not set"; missing=1; fi
+          done
+          wif=0
+          for v in TF_VAR_anthropic_federation_rule_id TF_VAR_anthropic_organization_id TF_VAR_anthropic_service_account_id; do
+            if [ -n "${!v}" ]; then wif=$((wif + 1)); fi
+          done
+          if [ "$wif" -ne 0 ] && [ "$wif" -ne 3 ]; then
+            echo "::error::set all three TF_VAR_ANTHROPIC_* WIF secrets, or none"; missing=1
+          fi
+          exit "$missing"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.AWS_APPLY_ROLE_ARN }}
+          role-session-name: deploy-${{ github.run_id }}
+          aws-region: ap-southeast-1
+          mask-aws-account-id: true
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.15.8"
+          terraform_wrapper: false
+      - name: terraform init
+        run: |
+          cp backend.tf.example backend.tf
+          terraform init -no-color -backend-config="bucket=$TF_STATE_BUCKET" > init.log 2>&1 || { grep -E 'Error' init.log | sed -E 's#"[^"]*"#"<redacted>"#g'; exit 1; }
+      # Error lines can still name a repo (GitHub API paths, quoted resource
+      # keys), so they go through a sed that masks owner/repo paths and every
+      # quoted string. Run `terraform plan` locally when you need the detail.
+      - id: plan
+        name: terraform plan
+        run: |
+          set +e
+          terraform plan -no-color -detailed-exitcode -out=tfplan > plan.log 2>&1
+          code=$?
+          set -e
+          echo "exit=$code" >> "$GITHUB_OUTPUT"
+          if [ "$code" -eq 1 ]; then
+            grep -E 'Error:' plan.log | sed -E 's#(github\.com/(repos/)?)[^/[:space:]]+/[^/[:space:]:"]+#\1<owner>/<repo>#g; s#"[^"]*"#"<redacted>"#g' | grep . || echo "plan failed; run terraform plan locally for details"
+            exit 1
+          fi
+          grep -E '^(Plan:|No changes\.|Changes to Outputs:)' plan.log | head -1 | tee -a "$GITHUB_STEP_SUMMARY" || echo "plan succeeded"
+          destroys=$(terraform show -json tfplan | jq '[.resource_changes[]? | select(.change.actions | index("delete"))] | length')
+          echo "destroys=$destroys" >> "$GITHUB_OUTPUT"
+      # Backstop for races between merges: a destructive plan on main needs the
+      # PR it came from to carry allow-destroy.
+      - name: Destroy guard
+        if: steps.plan.outputs.destroys != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          labels=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" --jq '[.[].labels[].name] | join(",")')
+          case ",$labels," in
+            *,allow-destroy,*) echo "Destroy allowed by the merged PR's allow-destroy label." ;;
+            *) echo "::error::Plan on main deletes or replaces resources and the merged PR has no allow-destroy label. Not applying."; exit 1 ;;
+          esac
+      # Applies exactly the plan above; a saved plan refuses to run if state moved.
+      - name: terraform apply
+        if: steps.plan.outputs.exit == '2'
+        run: |
+          if ! terraform apply -no-color tfplan > apply.log 2>&1; then
+            grep -E 'Error:' apply.log | sed -E 's#(github\.com/(repos/)?)[^/[:space:]]+/[^/[:space:]:"]+#\1<owner>/<repo>#g; s#"[^"]*"#"<redacted>"#g' | grep . || echo "apply failed; run terraform plan locally for details"
+            exit 1
+          fi
+          grep -E '^Apply complete!' apply.log | tee -a "$GITHUB_STEP_SUMMARY" || echo "apply succeeded"
+
+  # The one required check. Fails if anything it needs failed or was
+  # cancelled; a skipped job (plan on main, deploy on a PR) counts as fine.
+  ci-ok:
+    if: always()
+    needs: [guard, security, test, terraform, plan, deploy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
+      - run: echo ok
