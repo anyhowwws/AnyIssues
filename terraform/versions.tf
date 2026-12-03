@@ -25,6 +25,12 @@ terraform {
 
 provider "aws" {
   region = var.aws_region
+
+  # Cost attribution: Cost Explorer can group by this tag once it's activated
+  # as a cost-allocation tag (Billing -> Cost allocation tags).
+  default_tags {
+    tags = { App = var.project_name }
+  }
 }
 
 provider "github" {
